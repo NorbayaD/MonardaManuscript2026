@@ -1,0 +1,279 @@
+---
+title: "Monarda phylogenetic context (ITS)"
+author: "Norbaya J. Durr"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    code_folding: show
+params:
+  data_dir: "C:/Users/norba/OneDrive/Desktop/Monarda 2026"
+  survival_file: "R_Survival_Runs(Sheet1).csv"
+  growth_file:   "R_Shoot_Root_Runs(Sheet1).csv"
+  amf_file:      "AMF Quantification Raw Data.csv"
+  email:         "njdurr@ucdavis.edu"   # NCBI asks for an email with downloads
+---
+
+<!--
+WHAT THIS FILE DOES (three parts)
+  Part 1  Draws a simple "map" of where the three species sit in the genus
+          (from the published classification) with your results beside each.
+  Part 2  Downloads ITS DNA sequences from GenBank, aligns them, and builds
+          your own maximum-likelihood tree with bootstrap support.
+  Part 3  Compares how genetically different each pair of species is with how
+          differently they responded in your experiment (descriptive only:
+          3 species is too few for a statistical test).
+
+Everything is saved to <data_dir>/outputs/phylogeny/.
+Part 2 needs an internet connection (it talks to NCBI).
+-->
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 5, dpi = 150)
+```
+
+# 0. Packages (run the install lines ONCE in the console, not here)
+
+```r
+# Copy these two lines into the console the first time only:
+install.packages(c("tidyverse", "ape", "phangorn", "rentrez"))
+if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+BiocManager::install(c("Biostrings", "DECIPHER"), update = FALSE, ask = FALSE)
+```
+
+```{r packages}
+needed <- c("tidyverse", "ape", "phangorn", "rentrez", "Biostrings", "DECIPHER")
+missing <- needed[!sapply(needed, requireNamespace, quietly = TRUE)]
+if (length(missing)) stop("Install first (see section 0): ", paste(missing, collapse = ", "))
+invisible(lapply(needed, library, character.only = TRUE))
+
+out_dir <- file.path(params$data_dir, "outputs", "phylogeny")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+p <- function(f) file.path(params$data_dir, f)
+
+study <- c("Monarda fistulosa", "Monarda bradburiana", "Monarda punctata")
+```
+
+# 1. Summarise each species' responses (from your data)
+
+These numbers are what gets written beside each species on the trees.
+
+```{r responses}
+std_species <- function(x) {
+  x <- str_to_lower(str_trim(as.character(x)))
+  case_when(x %in% c("mb", "monbra") ~ "Monarda bradburiana",
+            x %in% c("mf", "monfis") ~ "Monarda fistulosa",
+            x %in% c("mp", "monpun") ~ "Monarda punctata", TRUE ~ x)
+}
+
+surv <- read_csv(p(params$survival_file), show_col_types = FALSE) |>
+  transmute(Species = std_species(`Species Code`), Moisture = `Moisture Condition`,
+            n_start = High_Num_Plants, n_alive = `Final Count`) |>
+  group_by(Species, Moisture) |>
+  summarise(pct = 100 * sum(n_alive) / sum(n_start), .groups = "drop") |>
+  pivot_wider(names_from = Moisture, values_from = pct, names_prefix = "surv_")
+
+growth <- read_csv(p(params$growth_file), show_col_types = FALSE) |>
+  transmute(Species = std_species(`Species Code`), total) |>
+  group_by(Species) |> summarise(length_cm = mean(total))
+
+amf <- read_csv(p(params$amf_file), show_col_types = FALSE) |>
+  filter(microbe != "0%") |>
+  transmute(Species = std_species(species), arb = log1p(arb), ves = log1p(ves),
+            hyp = as.integer(str_to_lower(str_trim(hyphae)) == "yes")) |>
+  group_by(Species) |>
+  summarise(arb_log = mean(arb, na.rm = TRUE), ves_log = mean(ves, na.rm = TRUE),
+            hyphae_prop = mean(hyp, na.rm = TRUE))
+
+resp <- surv |> left_join(growth, by = "Species") |> left_join(amf, by = "Species")
+resp
+write_csv(resp, file.path(out_dir, "species_response_summary.csv"))
+
+# short text label for each species, used on the trees
+resp_label <- resp |>
+  mutate(label = sprintf("survival dry %.0f%% / wet %.0f%%; hyphae %.0f%% of fields; arbuscules %.1f",
+                         surv_Dry, surv_Wet, 100 * hyphae_prop, arb_log)) |>
+  select(Species, label) |> deframe()
+resp_label
+```
+
+# Part 1. Species placed in the published classification
+
+Monarda has two subgenera. *M. punctata* is in subgenus *Cheilyctis*; *M. fistulosa* and *M. bradburiana* are in subgenus *Monarda* (Prather et al. 2002; Sammons 2011 — check the placement against Prather et al. Fig. 2 before publishing). This tree shows only that grouping, not branch lengths.
+
+```{r part1, fig.height=4}
+schematic <- read.tree(text =
+  "((Monarda_fistulosa,Monarda_bradburiana)subg._Monarda,Monarda_punctata)Monarda;")
+
+lab <- function(tips) {
+  sp <- gsub("_", " ", tips)
+  ifelse(sp %in% names(resp_label), paste0(sp, "   [", resp_label[sp], "]"), sp)
+}
+
+draw_schematic <- function() {
+  par(mar = c(1, 1, 2, 1))
+  t2 <- schematic; t2$tip.label <- lab(t2$tip.label)
+  plot(t2, use.edge.length = FALSE, font = 3, cex = 0.85, label.offset = 0.1,
+       x.lim = c(0, 9), main = "Study species in the Monarda classification")
+  nodelabels(c("Monarda", "subg. Monarda"), frame = "none", adj = c(1.1, -0.5), cex = 0.8)
+  mtext("M. punctata: subg. Cheilyctis", side = 1, line = -1, adj = 0, cex = 0.75)
+}
+draw_schematic()
+
+png(file.path(out_dir, "Fig8a_schematic_classification.png"), width = 2700, height = 1100, res = 300)
+draw_schematic(); invisible(dev.off())
+```
+
+# Part 2. Your own ITS tree from GenBank
+
+## 2.1 Which species to download
+
+- The three study species.
+- Two more Monarda species, one from each subgenus, so each study species has a relative in the tree.
+- *Pycnanthemum* and *Blephilia*: the genera closest to Monarda (Prather et al. 2002).
+- *Mentha* and *Thymus*: the outgroups Prather et al. used, to root the tree.
+
+```{r taxa}
+taxa <- c(study,
+          "Monarda didyma",            # subgenus Monarda
+          "Monarda citriodora",        # subgenus Cheilyctis
+          "Pycnanthemum virginianum",
+          "Blephilia ciliata",
+          "Mentha spicata",            # outgroup
+          "Thymus vulgaris")           # outgroup
+outgroups <- c("Mentha_spicata", "Thymus_vulgaris")
+```
+
+## 2.2 Download one ITS sequence per species
+
+For each species the code asks GenBank for ITS records of a sensible length (400–1000 bases), prefers ones that include the 5.8S gene (meaning the full ITS1–5.8S–ITS2 region), and keeps the longest.
+
+```{r download}
+set_entrez_key <- function() invisible(NULL)   # optional: add an NCBI API key here
+get_its <- function(sp) {
+  term <- sprintf('"%s"[Organism] AND (ITS1 OR "internal transcribed spacer") AND 400:1000[SLEN]', sp)
+  s <- entrez_search(db = "nuccore", term = term, retmax = 25)
+  Sys.sleep(0.5)                               # be polite to NCBI's servers
+  if (s$count == 0) { message("No ITS found for ", sp); return(NULL) }
+  fa <- entrez_fetch(db = "nuccore", id = s$ids, rettype = "fasta")
+  Sys.sleep(0.5)
+  tf <- tempfile(fileext = ".fasta"); writeLines(fa, tf)
+  seqs <- readDNAStringSet(tf)
+  full <- grepl("5\\.8S", names(seqs))
+  pool <- if (any(full)) seqs[full] else seqs
+  best <- pool[which.max(width(pool))]
+  info <- tibble(species = sp, accession = sub(" .*", "", names(best)),
+                 description = names(best), length = width(best), n_hits = s$count)
+  names(best) <- gsub(" ", "_", sp)
+  list(seq = best, info = info)
+}
+
+its <- map(taxa, get_its) |> compact()
+its_seqs <- do.call(c, map(its, "seq"))
+its_info <- map_dfr(its, "info")
+its_info                                      # <- these accessions go in Table S6
+write_csv(its_info, file.path(out_dir, "TableS6_ITS_accessions.csv"))
+writeXStringSet(its_seqs, file.path(out_dir, "ITS_raw.fasta"))
+
+missing_study <- setdiff(gsub(" ", "_", study), names(its_seqs))
+if (length(missing_study)) message("Study species with no ITS in GenBank: ",
+                                   paste(missing_study, collapse = ", "),
+                                   " — use the Part 1 schematic for these.")
+```
+
+## 2.3 Align the sequences
+
+An alignment lines up the same positions across species so differences can be counted.
+
+```{r align}
+aln <- AlignSeqs(its_seqs, verbose = FALSE)
+writeXStringSet(aln, file.path(out_dir, "ITS_aligned.fasta"))
+# Optional: open ITS_aligned.fasta in a viewer (e.g., AliView or Jalview) to eyeball it
+aln
+```
+
+## 2.4 Build the maximum-likelihood tree
+
+1. `modelTest` compares DNA substitution models and the best one (lowest BIC) is used.
+2. `pml_bb` finds the best tree under that model.
+3. 100 bootstrap replicates measure how well supported each branch is (values ≥ 70 are usually considered good support).
+
+```{r tree}
+dna <- as.DNAbin(aln)
+phy <- as.phyDat(dna)
+
+set.seed(2026)
+mt  <- modelTest(phy, model = c("JC", "K80", "HKY", "GTR"), control = pml.control(trace = 0))
+best_model <- mt$Model[which.min(mt$BIC)]
+best_model
+
+fit <- pml_bb(mt, control = pml.control(trace = 0))
+bs  <- bootstrap.pml(fit, bs = 100, optNni = TRUE, control = pml.control(trace = 0))
+
+og <- intersect(outgroups, fit$tree$tip.label)
+tree <- if (length(og)) root(fit$tree, outgroup = og, resolve.root = TRUE) else midpoint(fit$tree)
+tree <- plotBS(tree, bs, type = "none")    # attach bootstrap values to nodes
+write.tree(tree, file.path(out_dir, "ITS_ML_tree.nwk"))
+```
+
+## 2.5 Plot the tree with your results beside the study species
+
+```{r tree-plot, fig.height=6}
+draw_its_tree <- function() {
+  t2 <- tree
+  is_study <- gsub("_", " ", t2$tip.label) %in% study
+  t2$tip.label <- lab(t2$tip.label)
+  par(mar = c(3, 1, 2, 1))
+  plot(t2, font = 3, cex = 0.8, label.offset = 0.002,
+       tip.color = ifelse(is_study, "#C8553D", "grey30"),
+       x.lim = c(0, max(node.depth.edgelength(tree)) * 3.2),
+       main = paste0("ITS maximum-likelihood tree (", best_model, "; 100 bootstraps)"))
+  nodelabels(tree$node.label, frame = "none", adj = c(1.2, -0.4), cex = 0.7, col = "grey20")
+  add.scale.bar(cex = 0.7)
+}
+draw_its_tree()
+
+png(file.path(out_dir, "Fig8b_ITS_tree.png"), width = 2700, height = 1800, res = 300)
+draw_its_tree(); invisible(dev.off())
+```
+
+# Part 3. Genetic distance vs. response difference (descriptive)
+
+For each pair of study species: how different is their ITS (genetic distance), and how different were their responses (distance between their standardised response profiles)? If responses follow ancestry, the most genetically distant pair should also differ most in response. With only three species, read this as a pattern, not a test.
+
+```{r part3}
+gd <- dist.dna(dna, model = "K80", pairwise.deletion = TRUE) |> as.matrix()
+present <- intersect(gsub(" ", "_", study), rownames(gd))
+
+resp_mat <- resp |>
+  mutate(Species = gsub(" ", "_", Species)) |>
+  filter(Species %in% present) |>
+  column_to_rownames("Species") |>
+  scale() |> dist() |> as.matrix()
+
+pairs_tbl <- combn(present, 2, simplify = FALSE) |>
+  map_dfr(~ tibble(pair = paste(gsub("Monarda_", "M. ", .x), collapse = " – "),
+                   genetic_distance_K80 = gd[.x[1], .x[2]],
+                   response_distance = resp_mat[.x[1], .x[2]])) |>
+  arrange(genetic_distance_K80)
+pairs_tbl
+write_csv(pairs_tbl, file.path(out_dir, "pairwise_genetic_vs_response.csv"))
+
+ggplot(pairs_tbl, aes(genetic_distance_K80, response_distance, label = pair)) +
+  geom_point(size = 3, colour = "#C8553D") +
+  geom_text(vjust = -1, size = 3.5) +
+  expand_limits(y = 0) +
+  labs(x = "ITS genetic distance (K80)", y = "Response distance (standardised)",
+       caption = "Three species pairs; descriptive only, no statistical test.") +
+  theme_classic(base_size = 12)
+ggsave(file.path(out_dir, "FigS4_genetic_vs_response.png"), width = 6, height = 4, dpi = 300)
+```
+
+> Why no p-value: a test of phylogenetic signal (e.g., Blomberg's K or Pagel's λ) needs roughly 15–20+ species. With three, any pattern could arise by chance. Report this section as context, and say so in the paper.
+
+# Session info
+
+```{r session}
+sessionInfo()
+```
