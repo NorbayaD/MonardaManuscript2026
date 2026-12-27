@@ -1,0 +1,652 @@
+---
+title: "Monarda green-roof inoculum experiment: clean re-analysis"
+author: "Norbaya J. Durr"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    df_print: paged
+params:
+  data_dir: "C:/Users/norba/OneDrive/Desktop/Monarda 2026"
+  survival_file: "R_Survival_Runs(Sheet1).csv"
+  growth_file:   "R_Shoot_Root_Runs(Sheet1).csv"
+  amf_file:      "AMF Quantification Raw Data.csv"
+  fix_survival:  true    # raise Final Count to the number of plants measured for growth
+---
+
+<!--
+HOW TO USE
+1. Click Knit (Ctrl+Shift+K), or run chunks one at a time with the green arrow.
+   If running in the console, first create `params` with params <- list(...).
+2. The "Check files" chunk stops with a clear message if a file name is wrong
+   and lists what is actually in the folder.
+3. If the AMF file's column names differ, the "Load data" chunk prints the
+   real names; edit `amf_cols` to match.
+4. Tables and figures for the manuscript are saved to <data_dir>/outputs.
+
+DESIGN DECISIONS
+* Survival sheet is the source of truth for starting counts. Where more
+  plants were measured for growth than were recorded as surviving, Final
+  Count is raised to the number measured (fix_survival: true). Cells where
+  fewer plants were measured (subsamples) are left unchanged.
+* Survival = binomial GLM; concentration is a 0–1 slope because several
+  species x moisture x concentration cells have 0–3 plants.
+* M. bradburiana (19 seedlings, no 0% plants) is described, not modelled.
+* Growth = Gaussian LM on log(length + 1), M. fistulosa + M. punctata.
+* AMF = negative-binomial GLMM on counts (glmmTMB); log1p LMM kept for
+  comparison with the earlier manuscript results.
+-->
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 5.5, dpi = 150)
+```
+
+# Packages
+
+```{r packages}
+needed   <- c("tidyverse", "lme4", "lmerTest", "emmeans", "car",
+              "vegan", "broom", "broom.mixed", "performance")
+optional <- c("glmmTMB", "DHARMa", "brglm2")
+
+# Install missing packages ONCE in the console, not here (installing while
+# knitting can crash RStudio):  install.packages(c("glmmTMB", "DHARMa"))
+missing <- needed[!sapply(needed, requireNamespace, quietly = TRUE)]
+if (length(missing)) stop("Install these first in the console: ", paste(missing, collapse = ", "))
+
+invisible(lapply(needed, library, character.only = TRUE))
+has <- sapply(optional, requireNamespace, quietly = TRUE)
+if (has["glmmTMB"]) library(glmmTMB)
+if (has["DHARMa"])  library(DHARMa)
+has
+
+emm_options(lmer.df = "satterthwaite")
+theme_set(theme_classic(base_size = 12) +
+          theme(strip.background = element_blank()))
+
+conc_levels <- c("0%", "25%", "50%", "75%", "100%")
+sp_labels   <- c(monbra = "M. bradburiana", monfis = "M. fistulosa",
+                 monpun = "M. punctata")
+moist_cols  <- c(Dry = "#C8553D", Wet = "#2E86AB")
+```
+
+# Helper functions
+
+```{r helpers}
+std_species <- function(x) {
+  x <- str_to_lower(str_trim(as.character(x)))
+  case_when(
+    x %in% c("mb", "monbra", "monarda bradburiana", "bradburiana") ~ "monbra",
+    x %in% c("mf", "monfis", "monarda fistulosa",   "fistulosa")   ~ "monfis",
+    x %in% c("mp", "monpun", "monarda punctata",    "punctata")    ~ "monpun",
+    TRUE ~ x)
+}
+std_moist <- function(x) str_to_title(str_trim(as.character(x)))
+std_conc <- function(x) {
+  x <- str_replace_all(str_trim(as.character(x)), "\\s+", "")
+  x <- ifelse(str_detect(x, "%$"), x, paste0(x, "%"))
+  factor(x, levels = conc_levels)
+}
+conc_num <- function(f) as.numeric(sub("%", "", as.character(f))) / 100  # 0–1
+
+p <- function(f) file.path(params$data_dir, f)
+out_dir <- p("outputs")
+dir.create(out_dir, showWarnings = FALSE)
+```
+
+# Check files
+
+```{r check-files}
+files_needed <- c(survival = params$survival_file, growth = params$growth_file)
+found <- file.exists(p(files_needed))
+if (!all(found)) {
+  stop("Can't find: ", paste(files_needed[!found], collapse = ", "),
+       "\nFiles actually in ", params$data_dir, ":\n  ",
+       paste(list.files(params$data_dir), collapse = "\n  "),
+       "\nCopy the exact name into the params at the top of this file.")
+}
+has_amf <- file.exists(p(params$amf_file))
+if (!has_amf) message("AMF file not found (", params$amf_file, "); AMF sections will be skipped.")
+```
+
+# Load data
+
+```{r load-growth}
+growth_raw <- read_csv(p(params$growth_file), show_col_types = FALSE) |>
+  transmute(
+    Species  = std_species(`Species Code`),
+    Moisture = std_moist(`Moisture Condition`),
+    Conc     = std_conc(`Microbe Concentration`),
+    shoot, root, total) |>
+  mutate(conc = conc_num(Conc),
+         across(c(shoot, root, total), log1p, .names = "{.col}_log"),
+         root_shoot = root / shoot)
+```
+
+```{r load-survival}
+n_measured <- growth_raw |> count(Species, Moisture, Conc, name = "n_measured")
+
+surv_raw <- read_csv(p(params$survival_file), show_col_types = FALSE) |>
+  transmute(
+    Species  = std_species(`Species Code`),
+    Moisture = std_moist(`Moisture Condition`),
+    Conc     = std_conc(`Microbe Concentration`),
+    n_start  = High_Num_Plants,
+    n_alive_recorded = `Final Count`) |>
+  left_join(n_measured, by = c("Species", "Moisture", "Conc")) |>
+  mutate(n_measured = replace_na(n_measured, 0L),
+         n_alive = if (isTRUE(params$fix_survival)) pmax(n_alive_recorded, n_measured)
+                   else n_alive_recorded,
+         n_dead  = n_start - n_alive,
+         conc    = conc_num(Conc))
+
+# Rows changed by the correction (report these in Methods)
+surv_raw |>
+  filter(n_alive != n_alive_recorded) |>
+  select(Species, Moisture, Conc, n_start, n_alive_recorded, n_measured, n_alive)
+
+stopifnot(all(surv_raw$n_alive <= surv_raw$n_start))
+
+# factors for modelling
+surv_raw   <- surv_raw   |> mutate(Species = factor(Species), Moisture = factor(Moisture))
+growth_raw <- growth_raw |> mutate(Species = factor(Species), Moisture = factor(Moisture))
+```
+
+```{r load-amf}
+# ---- Edit these to match the column names in your AMF file ----
+amf_cols <- list(species = "species", moisture = "moist",
+                 conc = "microbe", date = "Date",
+                 ves = "ves", arb = "arb", hyp = "hyphae")   # hyphae is yes/no
+
+if (has_amf) {
+  amf_raw <- read_csv(p(params$amf_file), show_col_types = FALSE)
+  names(amf_raw) <- make.names(names(amf_raw))   # "Microbial Concentration" -> Microbial.Concentration
+  miss_cols <- setdiff(unlist(amf_cols), names(amf_raw))
+  if (length(miss_cols)) {
+    message("AMF columns not found: ", paste(miss_cols, collapse = ", "),
+            "\nColumns in your file: ", paste(names(amf_raw), collapse = ", "),
+            "\nEdit amf_cols above. AMF sections skipped for now.")
+    has_amf <- FALSE
+  } else {
+    amf <- amf_raw |>
+      transmute(
+        Species    = factor(std_species(.data[[amf_cols$species]])),
+        Moisture   = factor(std_moist(.data[[amf_cols$moisture]])),
+        Conc       = std_conc(.data[[amf_cols$conc]]),
+        Date       = factor(.data[[amf_cols$date]]),
+        Vesicles   = .data[[amf_cols$ves]],
+        Arbuscules = .data[[amf_cols$arb]],
+        Hyphae_raw = str_to_lower(str_trim(as.character(.data[[amf_cols$hyp]])))) |>
+      mutate(Hyphae = case_when(Hyphae_raw %in% c("yes", "y", "1", "present", "true") ~ 1L,
+                                Hyphae_raw %in% c("no", "n", "0", "absent", "false") ~ 0L,
+                                TRUE ~ NA_integer_),
+             conc = conc_num(Conc), Sample = factor(row_number()))
+    # check every hyphae value was recognised (anything listed here becomes NA)
+    print(amf |> filter(is.na(Hyphae)) |> count(Hyphae_raw))
+    print(amf |> count(Species, Moisture, Conc))   # rows (microscope fields) per treatment
+  }
+}
+has_amf
+```
+
+# 1. Data checks
+
+```{r check-growth-vs-survivors}
+# Treatments with survivors but no growth data, or fewer measured than survived
+surv_raw |>
+  select(Species, Moisture, Conc, n_alive, n_measured) |>
+  filter(n_alive > 0, n_measured < n_alive)
+```
+
+> Fewer measured than survived is expected where a subsample was measured. M. fistulosa Wet 100% (5 survivors, 0 growth rows) is worth checking against the datasheets.
+
+```{r check-cells}
+# Seedlings per treatment — anything < 3 can't support a treatment-level contrast
+surv_raw |>
+  select(Species, Moisture, Conc, n_start, n_alive) |>
+  pivot_wider(names_from = Conc, values_from = c(n_start, n_alive))
+```
+
+```{r check-outliers}
+# Very short roots or root shorter than shoot
+growth_raw |> filter(root < 3 | root_shoot < 1) |>
+  select(Species, Moisture, Conc, shoot, root, total)
+```
+
+> The M. bradburiana Wet 100% plant with a 1.7 cm root is one of 8 wet M. bradburiana plants; check whether the root broke at harvest.
+
+# 2. Survival
+
+## 2.1 Pooled survival
+
+```{r surv-desc}
+surv_pooled <- surv_raw |>
+  group_by(Species, Moisture) |>
+  summarise(n_start = sum(n_start), n_alive = sum(n_alive),
+            pct = round(100 * n_alive / n_start, 1), .groups = "drop")
+surv_pooled
+
+surv_raw |>
+  group_by(Moisture) |>
+  summarise(n_start = sum(n_start), n_alive = sum(n_alive),
+            pct = round(100 * n_alive / n_start, 1))
+```
+
+## 2.2 Binomial GLM (M. fistulosa + M. punctata)
+
+```{r surv-model}
+surv_fm <- surv_raw |> filter(Species != "monbra", n_start > 0) |> droplevels()
+
+surv_mod <- glm(cbind(n_alive, n_dead) ~ Species * Moisture * conc,
+                family = binomial, data = surv_fm)
+
+disp <- deviance(surv_mod) / df.residual(surv_mod); disp
+overdispersed <- disp > 1.5
+if (overdispersed) {
+  surv_mod <- update(surv_mod, family = quasibinomial)
+  message("Overdispersion (", round(disp, 2), "): refit as quasibinomial; F tests used.")
+}
+
+surv_anova <- car::Anova(surv_mod, type = 3, test.statistic = if (overdispersed) "F" else "LR")
+surv_anova
+```
+
+```{r surv-slopes}
+# Change in log-odds of survival from 0% to 100% inoculum
+surv_slopes <- summary(emtrends(surv_mod, ~ Species * Moisture, var = "conc"), infer = TRUE) |>
+  as.data.frame() |>
+  mutate(OR_0_to_100 = exp(conc.trend))
+surv_slopes
+
+# Dry vs wet within species, at 50% inoculum
+emmeans(surv_mod, pairwise ~ Moisture | Species, type = "response", at = list(conc = 0.5))
+```
+
+## 2.3 M. bradburiana (descriptive / sensitivity)
+
+```{r surv-monbra}
+mb <- surv_raw |> filter(Species == "monbra", n_start > 0)
+mb
+if (has["brglm2"]) {
+  mb_mod <- glm(cbind(n_alive, n_dead) ~ Moisture + conc, family = binomial,
+                data = mb, method = brglm2::brglmFit)
+  summary(mb_mod)
+}
+```
+
+## 2.4 Survival figure
+
+```{r surv-fig}
+surv_pred <- expand_grid(Species = levels(surv_fm$Species),
+                         Moisture = levels(surv_fm$Moisture),
+                         conc = seq(0, 1, 0.02))
+pr <- predict(surv_mod, newdata = surv_pred, type = "link", se.fit = TRUE)
+surv_pred <- surv_pred |>
+  mutate(fit = plogis(pr$fit),
+         lo  = plogis(pr$fit - 1.96 * pr$se.fit),
+         hi  = plogis(pr$fit + 1.96 * pr$se.fit))
+
+fig_surv <- ggplot() +
+  geom_ribbon(data = surv_pred, aes(conc * 100, ymin = lo, ymax = hi, fill = Moisture), alpha = .2) +
+  geom_line(data = surv_pred, aes(conc * 100, fit, colour = Moisture), linewidth = 1) +
+  geom_point(data = surv_raw |> filter(n_start > 0),
+             aes(conc * 100, n_alive / n_start, colour = Moisture, size = n_start),
+             position = position_dodge(width = 6), alpha = .8) +
+  facet_wrap(~ Species, labeller = as_labeller(sp_labels)) +
+  scale_colour_manual(values = moist_cols) + scale_fill_manual(values = moist_cols) +
+  scale_size_area(max_size = 6, name = "Seedlings") +
+  labs(x = "Green-roof inoculum (%)", y = "Proportion surviving")
+fig_surv
+ggsave(file.path(out_dir, "Fig4_survival.png"), fig_surv, width = 9, height = 4, dpi = 300)
+```
+
+# 3. Growth
+
+```{r growth-desc}
+growth_raw |>
+  group_by(Species, Moisture, Conc) |>
+  summarise(n = n(), across(c(shoot, root, total), ~ round(mean(.x), 2)), .groups = "drop")
+```
+
+```{r growth-models}
+growth_fm <- growth_raw |> filter(Species != "monbra") |> droplevels()
+
+growth_mods <- map(set_names(c("shoot_log", "root_log", "total_log")), function(resp)
+  lm(reformulate("Species * Moisture * conc", response = resp), data = growth_fm))
+
+growth_anova <- map(growth_mods, ~ car::Anova(.x, type = 3))
+growth_anova
+
+growth_slopes <- map_dfr(growth_mods, ~ summary(emtrends(.x, ~ Species * Moisture, var = "conc"),
+                                                infer = TRUE) |> as.data.frame(),
+                         .id = "Response")
+growth_slopes
+```
+
+```{r growth-diagnostics, fig.height=7}
+par(mfrow = c(3, 2))
+walk(growth_mods, ~ plot(.x, which = 1:2))
+par(mfrow = c(1, 1))
+```
+
+```{r growth-species-effect}
+# Species differences in total length, all three species
+growth_all <- lm(total_log ~ Species + Moisture + conc + Species:Moisture, data = growth_raw)
+car::Anova(growth_all, type = 2)
+emmeans(growth_all, pairwise ~ Species)
+```
+
+```{r growth-fig}
+fig_growth <- ggplot(growth_raw, aes(conc * 100, total, colour = Moisture)) +
+  geom_point(position = position_jitter(width = 2, height = 0), alpha = .6) +
+  geom_smooth(data = growth_fm, method = "lm", formula = y ~ x, se = TRUE) +
+  facet_wrap(~ Species, labeller = as_labeller(sp_labels)) +
+  scale_colour_manual(values = moist_cols) +
+  scale_y_continuous(trans = "log1p") +
+  labs(x = "Green-roof inoculum (%)", y = "Total length (cm, log scale)")
+fig_growth
+ggsave(file.path(out_dir, "Fig5_growth.png"), fig_growth, width = 9, height = 4, dpi = 300)
+```
+
+# 4. AMF colonization
+
+```{r amf-guard, include=FALSE}
+knitr::opts_chunk$set(eval = has_amf)
+```
+
+Vesicles and arbuscules are counts; hyphae is presence/absence (yes/no), so it is analysed separately as a proportion.
+
+```{r amf-desc}
+# counts: vesicles and arbuscules
+amf_long <- amf |>
+  pivot_longer(c(Vesicles, Arbuscules), names_to = "Structure", values_to = "count") |>
+  mutate(Structure = factor(Structure), count_log = log1p(count))
+
+amf_long |>
+  group_by(Species, Moisture, Conc, Structure) |>
+  summarise(n = n(), mean = round(mean(count, na.rm = TRUE), 2),
+            prop_zero = round(mean(count == 0, na.rm = TRUE), 2), .groups = "drop")
+
+# hyphae: proportion of observations with hyphae present
+amf |>
+  group_by(Species, Moisture, Conc) |>
+  summarise(n = n(), hyphae_present = round(mean(Hyphae, na.rm = TRUE), 2), .groups = "drop")
+
+nlevels(amf$Date)   # fewer than ~5 dates = random intercept poorly estimated
+```
+
+## 4.1 Models for inoculated treatments (25–100%)
+
+Vesicles and arbuscules: negative-binomial GLMM. Hyphae: binomial GLMM (presence/absence).
+
+```{r amf-nb}
+amf_inoc <- amf |> filter(Conc != "0%") |> droplevels()
+if (has["glmmTMB"]) {
+  amf_nb <- map(set_names(c("Vesicles", "Arbuscules")), function(s)
+    glmmTMB(reformulate("Species * Moisture + Conc + (1 | Date)", response = s),
+            family = nbinom2, data = amf_inoc))
+  amf_hyp <- glmmTMB(Hyphae ~ Species * Moisture + Conc + (1 | Date),
+                     family = binomial, data = amf_inoc)
+  amf_models <- c(amf_nb, list(Hyphae = amf_hyp))
+
+  print(map(amf_models, ~ car::Anova(.x, type = 2)))
+  print(map(amf_models, ~ emmeans(.x, pairwise ~ Moisture | Species, type = "response")))
+  if (has["DHARMa"]) walk(amf_models, ~ plot(simulateResiduals(.x)))
+}
+```
+
+## 4.2 log(count + 1) LMM (comparison with earlier results)
+
+```{r amf-lmm}
+amf_lmm <- lmer(count_log ~ Species * Moisture * Structure + Conc + (1 | Date) + (1 | Sample),
+                data = amf_long)
+anova(amf_lmm)
+performance::check_singularity(amf_lmm)
+emmeans(amf_lmm, ~ Conc | Structure) |> pairs(adjust = "tukey")
+```
+
+## 4.3 PERMANOVA
+
+```{r amf-permanova}
+amf_cc  <- amf_inoc |> drop_na(Vesicles, Arbuscules, Hyphae)
+amf_mat <- cbind(log1p(as.matrix(amf_cc[, c("Vesicles", "Arbuscules")])),
+                 Hyphae = amf_cc$Hyphae)   # hyphae enters as 0/1
+set.seed(2026)
+adonis2(amf_mat ~ Species * Moisture + Conc, data = amf_cc,
+        method = "euclidean", permutations = 999, by = "terms")
+anova(betadisper(vegdist(amf_mat, "euclidean"), interaction(amf_cc$Species, amf_cc$Moisture)))
+```
+
+```{r amf-fig}
+fig_amf <- amf_long |>
+  group_by(Species, Moisture, Conc, Structure) |>
+  summarise(m = mean(count_log, na.rm = TRUE),
+            se = sd(count_log, na.rm = TRUE) / sqrt(n()), .groups = "drop") |>
+  ggplot(aes(Conc, m, colour = Moisture, group = Moisture)) +
+  geom_line() + geom_point() +
+  geom_errorbar(aes(ymin = m - se, ymax = m + se), width = .15) +
+  facet_grid(Structure ~ Species, labeller = labeller(Species = sp_labels), scales = "free_y") +
+  scale_colour_manual(values = moist_cols) +
+  labs(x = "Green-roof inoculum", y = "log(count + 1), mean ± SE")
+fig_amf
+ggsave(file.path(out_dir, "Fig3_AMF.png"), fig_amf, width = 9, height = 5, dpi = 300)
+
+fig_hyp <- amf |>
+  group_by(Species, Moisture, Conc) |>
+  summarise(prop = mean(Hyphae, na.rm = TRUE), n = sum(!is.na(Hyphae)), .groups = "drop") |>
+  mutate(se = sqrt(prop * (1 - prop) / n)) |>
+  ggplot(aes(Conc, prop, colour = Moisture, group = Moisture)) +
+  geom_line() + geom_point() +
+  geom_errorbar(aes(ymin = pmax(prop - se, 0), ymax = pmin(prop + se, 1)), width = .15) +
+  facet_wrap(~ Species, labeller = as_labeller(sp_labels)) +
+  scale_colour_manual(values = moist_cols) +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(x = "Green-roof inoculum", y = "Proportion with hyphae present (± SE)")
+fig_hyp
+ggsave(file.path(out_dir, "Fig3b_hyphae.png"), fig_hyp, width = 9, height = 3.5, dpi = 300)
+```
+
+```{r amf-unguard, include=FALSE}
+knitr::opts_chunk$set(eval = TRUE)
+```
+
+# 5. Forest plot of inoculum effects (Figure 7, replaces the alluvial plot)
+
+```{r forest}
+stage_levels <- c("Survival\n(log-odds)",
+                  "AMF colonization\n(arbuscules, 25–100%)",
+                  "Total length\n(log[cm + 1])")
+
+tidy_slopes <- function(df, stage) {
+  df |>
+    rename_with(~ "lo", any_of(c("lower.CL", "asymp.LCL"))) |>
+    rename_with(~ "hi", any_of(c("upper.CL", "asymp.UCL"))) |>
+    transmute(Stage = stage, Species, Moisture, est = conc.trend, lo, hi, p = p.value)
+}
+
+forest_df <- bind_rows(
+  tidy_slopes(surv_slopes, stage_levels[1]),
+  tidy_slopes(growth_slopes |> filter(Response == "total_log"), stage_levels[3]))
+
+if (has_amf) {
+  amf_fm <- amf_inoc |> filter(Species != "monbra") |> droplevels()
+  amf_slope_mod <- if (has["glmmTMB"]) {
+    glmmTMB(Arbuscules ~ Species * Moisture * conc + (1 | Date), family = nbinom2, data = amf_fm)
+  } else {
+    lmer(log1p(Arbuscules) ~ Species * Moisture * conc + (1 | Date), data = amf_fm)
+  }
+  forest_df <- bind_rows(forest_df,
+    tidy_slopes(summary(emtrends(amf_slope_mod, ~ Species * Moisture, var = "conc"),
+                        infer = TRUE) |> as.data.frame(), stage_levels[2]))
+}
+
+forest_df <- forest_df |>
+  mutate(Stage = factor(Stage, levels = stage_levels),
+         Species = factor(Species, levels = c("monpun", "monfis")),
+         fill_key = if_else(p < 0.05, as.character(Moisture), "none"))
+forest_df
+
+fig_forest <- ggplot(forest_df, aes(est, Species, colour = Moisture)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0.15,
+                 position = position_dodge(width = 0.5)) +
+  geom_point(aes(fill = fill_key), shape = 21, size = 3, stroke = 1,
+             position = position_dodge(width = 0.5)) +
+  facet_wrap(~ Stage, nrow = 1, scales = "free_x") +
+  scale_colour_manual(values = moist_cols, name = "Moisture") +
+  scale_fill_manual(values = c(moist_cols, none = "white"), guide = "none") +
+  scale_y_discrete(labels = sp_labels) +
+  labs(x = "Change from 0% to 100% inoculum (slope ± 95% CI; filled = p < 0.05)", y = NULL) +
+  theme(axis.text.y = element_text(face = "italic"), legend.position = "bottom")
+fig_forest
+ggsave(file.path(out_dir, "Fig7_forest_inoculum_effects.png"), fig_forest, width = 9, height = 3.8, dpi = 300)
+ggsave(file.path(out_dir, "Fig7_forest_inoculum_effects.pdf"), fig_forest, width = 9, height = 3.8)
+```
+
+# 6. Tables for the manuscript
+
+```{r export}
+write_csv(surv_raw |> select(Species, Moisture, Conc, n_start, n_alive_recorded, n_measured, n_alive),
+          file.path(out_dir, "survival_counts_used.csv"))
+write_csv(surv_pooled, file.path(out_dir, "survival_pooled.csv"))
+write_csv(broom::tidy(surv_anova), file.path(out_dir, "TableS3_survival_anova.csv"))
+iwalk(growth_anova, ~ write_csv(broom::tidy(.x), file.path(out_dir, paste0("Table2_", .y, "_anova.csv"))))
+write_csv(forest_df, file.path(out_dir, "Fig7_forest_values.csv"))
+list.files(out_dir)
+```
+
+# 7. Relationships among AMF structures
+
+Do roots with more vesicles also have more arbuscules? Is hyphal presence linked to either? Uses inoculated treatments only (25–100%), because the all-zero 0% roots would make every structure look correlated.
+
+```{r amf-rel-guard, include=FALSE}
+knitr::opts_chunk$set(eval = has_amf)
+```
+
+## 7.1 Spearman correlations (overall and by species)
+
+Spearman's rho: +1 = both rise together, −1 = one rises as the other falls, 0 = no link. With hyphae coded 0/1, a positive rho means that structure is higher where hyphae are present.
+
+```{r amf-cor}
+amf_rel <- amf |> filter(Conc != "0%") |> drop_na(Vesicles, Arbuscules, Hyphae)
+
+pairs_list <- list(c("Vesicles", "Arbuscules"),
+                   c("Vesicles", "Hyphae"),
+                   c("Arbuscules", "Hyphae"))
+
+spearman_tbl <- function(d) {
+  map_dfr(pairs_list, function(pr) {
+    ct <- tryCatch(suppressWarnings(cor.test(d[[pr[1]]], d[[pr[2]]],
+                                             method = "spearman", exact = FALSE)),
+                   error = function(e) NULL)
+    tibble(pair = paste(pr, collapse = " × "),
+           rho  = if (is.null(ct)) NA_real_ else unname(ct$estimate),
+           p    = if (is.null(ct)) NA_real_ else ct$p.value,
+           n    = nrow(d))
+  })
+}
+
+cor_tbl <- bind_rows(
+  spearman_tbl(amf_rel) |> mutate(Species = "All species"),
+  amf_rel |> group_split(Species) |>
+    map_dfr(~ spearman_tbl(.x) |> mutate(Species = sp_labels[as.character(.x$Species[1])]))
+) |>
+  mutate(p_adj = p.adjust(p, method = "BH"),
+         stars = case_when(p_adj < 0.001 ~ "***", p_adj < 0.01 ~ "**",
+                           p_adj < 0.05 ~ "*", TRUE ~ ""),
+         label = if_else(is.na(rho), "n/a", paste0(sprintf("%.2f", rho), stars)),
+         Species = factor(Species, levels = c("All species", sp_labels)))
+cor_tbl
+
+fig_cor <- ggplot(cor_tbl, aes(pair, Species, fill = rho)) +
+  geom_tile(colour = "white", linewidth = 1) +
+  geom_text(aes(label = label), size = 4) +
+  scale_fill_gradient2(low = "#2E86AB", mid = "white", high = "#C8553D",
+                       midpoint = 0, limits = c(-1, 1), na.value = "grey90",
+                       name = "Spearman ρ") +
+  labs(x = NULL, y = NULL,
+       caption = "Inoculated treatments (25–100%). * BH-adjusted p < 0.05, ** < 0.01, *** < 0.001. n/a = structure did not vary.") +
+  theme(axis.text.y = element_text(face = "italic"))
+fig_cor
+ggsave(file.path(out_dir, "FigS_AMF_structure_correlations.png"), fig_cor, width = 8, height = 3.5, dpi = 300)
+write_csv(cor_tbl, file.path(out_dir, "TableS_AMF_structure_correlations.csv"))
+```
+
+## 7.2 Models: are the links still there after accounting for species, moisture and inoculum?
+
+Correlations can appear just because some treatments have more of everything. These models ask whether, within the same species × moisture × concentration, roots with more vesicles also have more arbuscules, and so on.
+
+```{r amf-rel-models}
+if (has["glmmTMB"]) {
+  # Arbuscule counts predicted by vesicles and hyphal presence
+  rel_arb <- glmmTMB(Arbuscules ~ log1p(Vesicles) + Hyphae + Species * Moisture + Conc + (1 | Date),
+                     family = nbinom2, data = amf_rel)
+  # Hyphal presence predicted by vesicles and arbuscules
+  rel_hyp <- glmmTMB(Hyphae ~ log1p(Vesicles) + log1p(Arbuscules) + Species * Moisture + Conc + (1 | Date),
+                     family = binomial, data = amf_rel)
+
+  rel_effects <- bind_rows(
+    broom.mixed::tidy(rel_arb, effects = "fixed", conf.int = TRUE, exponentiate = TRUE) |>
+      mutate(Response = "Arbuscules (rate ratio)"),
+    broom.mixed::tidy(rel_hyp, effects = "fixed", conf.int = TRUE, exponentiate = TRUE) |>
+      mutate(Response = "Hyphae present (odds ratio)")
+  ) |>
+    filter(term %in% c("log1p(Vesicles)", "log1p(Arbuscules)", "Hyphae")) |>
+    select(Response, term, estimate, conf.low, conf.high, p.value)
+  print(rel_effects)
+  # Reading it: a ratio > 1 means more of the predictor goes with more of the response.
+  # For log1p(Vesicles), the ratio is per e-fold (~2.7x) increase in vesicles.
+  # For Hyphae (0/1), it is arbuscules where hyphae are present vs absent.
+
+  # Does the vesicle–arbuscule link differ among species?
+  rel_arb_sp <- update(rel_arb, . ~ . + log1p(Vesicles):Species)
+  print(anova(rel_arb, rel_arb_sp))
+
+  write_csv(rel_effects, file.path(out_dir, "TableS_AMF_structure_models.csv"))
+}
+```
+
+## 7.3 Plots
+
+```{r amf-rel-figs, fig.height=4.5}
+amf_rel_plot <- amf_rel |>
+  mutate(Hyphae_f = factor(Hyphae, levels = c(0, 1), labels = c("Absent", "Present")))
+
+# Vesicles vs arbuscules, coloured by hyphal presence
+fig_va <- ggplot(amf_rel_plot, aes(Vesicles, Arbuscules)) +
+  geom_jitter(aes(colour = Hyphae_f), width = 0.25, height = 0.25, alpha = .6) +
+  geom_smooth(method = "lm", formula = y ~ x, colour = "black", se = TRUE) +
+  facet_wrap(~ Species, labeller = as_labeller(sp_labels)) +
+  scale_x_continuous(trans = "log1p") + scale_y_continuous(trans = "log1p") +
+  scale_colour_manual(values = c(Absent = "grey60", Present = "#6A4C93"), name = "Hyphae") +
+  labs(x = "Vesicles (log scale)", y = "Arbuscules (log scale)")
+fig_va
+ggsave(file.path(out_dir, "FigS_vesicles_vs_arbuscules.png"), fig_va, width = 9, height = 4, dpi = 300)
+
+# Vesicle and arbuscule counts where hyphae were absent vs present
+fig_hyp_box <- amf_rel_plot |>
+  pivot_longer(c(Vesicles, Arbuscules), names_to = "Structure", values_to = "count") |>
+  ggplot(aes(Hyphae_f, count, fill = Hyphae_f)) +
+  geom_boxplot(outlier.shape = NA, alpha = .6) +
+  geom_jitter(width = .15, height = 0, alpha = .3, size = 1) +
+  facet_grid(Structure ~ Species, labeller = labeller(Species = sp_labels), scales = "free_y") +
+  scale_y_continuous(trans = "log1p") +
+  scale_fill_manual(values = c(Absent = "grey70", Present = "#6A4C93"), guide = "none") +
+  labs(x = "Hyphae", y = "Count (log scale)")
+fig_hyp_box
+ggsave(file.path(out_dir, "FigS_counts_by_hyphae.png"), fig_hyp_box, width = 9, height = 5, dpi = 300)
+```
+
+> Caution: each row appears to be one microscope field, and fields from the same plant are not independent, so p-values here are optimistic. If a plant or slide ID exists, add `(1 | Plant)` to the models in 7.2 and compute the correlations on plant-level means.
+
+```{r amf-rel-unguard, include=FALSE}
+knitr::opts_chunk$set(eval = TRUE)
+```
+
+# Session info
+
+```{r session}
+sessionInfo()
+```
